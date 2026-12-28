@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -31,7 +32,11 @@ class ReaderApp:
         self.root.minsize(520, 400)
         self.settings = load_settings()
         self.busy = False
+        self.monitoring = False
+        self.live_seen = set()
+        self.tts_queue = queue.Queue()
         self._ui()
+        threading.Thread(target=self._tts_worker, daemon=True).start()
 
     def _ui(self):
         style = ttk.Style()
@@ -45,7 +50,9 @@ class ReaderApp:
         bar.pack(fill="x", pady=(0, 10))
         self.select_btn = ttk.Button(bar, text="Pilih area layar", command=self.select_area)
         self.select_btn.pack(side="left")
-        ttk.Button(bar, text="Buka gambar…", command=self.open_image).pack(side="left", padx=8)
+        self.monitor_btn = ttk.Button(bar, text="Pantau live & baca chat", command=self.start_live_selection)
+        self.monitor_btn.pack(side="left", padx=8)
+        ttk.Button(bar, text="Buka gambar…", command=self.open_image).pack(side="left")
         ttk.Button(bar, text="Suara & pengaturan", command=self.settings_dialog).pack(side="right")
         ttk.Label(outer, text="Teks hasil OCR (bisa diedit)").pack(anchor="w", pady=(4, 5))
         self.text = tk.Text(outer, wrap="word", font=("Segoe UI", 11), undo=True, padx=10, pady=9, height=12)
@@ -59,6 +66,14 @@ class ReaderApp:
         self.status.pack(side="right")
 
     def select_area(self):
+        self._selection_mode = "ocr"
+        self.root.withdraw()
+        self.root.after(250, self._show_selector)
+
+    def start_live_selection(self):
+        if self.monitoring:
+            return
+        self._selection_mode = "live"
         self.root.withdraw()
         self.root.after(250, self._show_selector)
 
@@ -92,11 +107,72 @@ class ReaderApp:
             overlay.destroy()
             self.root.deiconify()
             if x2 - x1 < 8 or y2 - y1 < 8: return
-            self._ocr(shot.crop((x1, y1, x2, y2)))
+            if getattr(self, "_selection_mode", "ocr") == "live":
+                self.monitor_bbox = (x1, y1, x2, y2)
+                self._start_monitor()
+            else:
+                self._ocr(shot.crop((x1, y1, x2, y2)))
         canvas.bind("<Button-1>", down)
         canvas.bind("<B1-Motion>", move)
         canvas.bind("<ButtonRelease-1>", up)
         overlay.bind("<Escape>", lambda _e: (overlay.destroy(), self.root.deiconify()))
+
+    def _start_monitor(self):
+        exe = os.environ.get("TESSERACT_EXE") or shutil.which("tesseract")
+        if not exe:
+            messagebox.showerror("Tesseract tidak ditemukan", "Install Tesseract OCR lalu tambahkan ke PATH, atau set variabel TESSERACT_EXE.")
+            return
+        self.monitoring = True
+        self.live_seen.clear()
+        self.status.config(text="Menyiapkan pemantauan…")
+        threading.Thread(target=self._monitor_loop, args=(exe, self.monitor_bbox), daemon=True).start()
+
+    def _monitor_loop(self, exe, bbox):
+        from PIL import ImageGrab
+        first_frame = True
+        while self.monitoring:
+            path = None
+            try:
+                image = ImageGrab.grab(bbox=bbox)
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                    path = f.name
+                image.save(path)
+                result = subprocess.run([exe, path, "stdout", "-l", "eng+ind", "--psm", "6"], capture_output=True, text=True, timeout=15)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip() or "OCR gagal")
+                lines = [" ".join(line.split()) for line in result.stdout.splitlines() if len(line.strip()) > 2]
+                if first_frame:
+                    self.live_seen.update(lines)
+                    first_frame = False
+                else:
+                    for line in lines:
+                        if line not in self.live_seen:
+                            self.live_seen.add(line)
+                            self.tts_queue.put(line)
+                    if len(self.live_seen) > 600:
+                        self.live_seen = set(lines)
+                self.root.after(0, lambda: self.status.config(text="Memantau chat live"))
+            except Exception as e:
+                if self.monitoring:
+                    self.root.after(0, lambda msg=str(e): self.status.config(text="OCR: " + msg[:70]))
+            finally:
+                if path and os.path.exists(path):
+                    try: os.unlink(path)
+                    except OSError: pass
+            for _ in range(8):
+                if not self.monitoring: break
+                threading.Event().wait(0.15)
+
+    def _tts_worker(self):
+        while True:
+            line = self.tts_queue.get()
+            if line is None:
+                self.tts_queue.task_done()
+                return
+            try:
+                self._speak(line, self.settings.copy())
+            finally:
+                self.tts_queue.task_done()
 
     def open_image(self):
         path = filedialog.askopenfilename(filetypes=[("Gambar", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff"), ("Semua file", "*.*")])
@@ -174,12 +250,17 @@ class ReaderApp:
             self.root.after(0, lambda: self.status.config(text="Siap"))
 
     def stop(self):
+        self.monitoring = False
+        while True:
+            try: self.tts_queue.get_nowait(); self.tts_queue.task_done()
+            except queue.Empty: break
         proc = getattr(self, "speech_proc", None)
         if proc and proc.poll() is None: proc.terminate()
         path = getattr(self, "audio_path", None)
         if path and os.path.exists(path):
             try: os.unlink(path)
             except OSError: pass
+        self.status.config(text="Pemantauan dihentikan")
 
     def settings_dialog(self):
         win = tk.Toplevel(self.root)
